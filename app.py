@@ -7,14 +7,20 @@ columnas, rangos válidos, umbrales y métodos desde la barra lateral.
 
 import io
 import json
+import os
 import re
 import unicodedata
+from datetime import datetime
 
+import markdown as md_lib
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from docx import Document
+from docx.shared import Pt
+from openai import OpenAI
 from sklearn.impute import KNNImputer
 
 st.set_page_config(page_title="Preproceso y EDA · Desempeño estudiantil", page_icon="🎓", layout="wide")
@@ -457,6 +463,259 @@ def a_csv(df):
     return df.to_csv(index=False).encode("utf-8-sig")
 
 
+# ------------------------------------------------------------------ hallazgos automáticos y contexto para el LLM
+def hallazgos_automaticos(df, res, cfg, nums_eda, cats_eda, col_nota, n_atip):
+    """Hallazgos calculados con estadística descriptiva (sin IA)."""
+    H = []
+    n0, n1 = res["n_inicial"], len(df)
+    H.append(f"Se trabajó con **{n1} registros** ({n0} originales; {n0 - n1} eliminados por duplicados, "
+             f"atípicos o nulos).")
+    if len(res["problemas"]):
+        H.append(f"Se corrigieron **{len(res['problemas'])} problemas de formato o rango** "
+                 f"(números escritos en palabras, valores no numéricos o fuera de rango).")
+    imp = {k: v for k, v in res["imputados"].items() if v}
+    if imp:
+        H.append(f"Se imputaron **{sum(imp.values())} valores nulos** ("
+                 + ", ".join(f"{k}: {v}" for k, v in imp.items()) + ").")
+    if n_atip:
+        H.append(f"Se detectaron **{n_atip} {'valor atípico' if n_atip == 1 else 'valores atípicos'}** con {cfg['metodo_atipicos']} "
+                 f"(parámetro {cfg['k_atipicos']}); acción aplicada: {cfg['accion_atipicos']}.")
+    if col_nota in df.columns and df[col_nota].notna().any():
+        s = df[col_nota]
+        H.append(f"**{col_nota}**: promedio {s.mean():.2f}, mediana {s.median():.2f}, desviación {s.std():.2f} "
+                 f"(rango {s.min():.1f}–{s.max():.1f}).")
+        if "aprobado" in df.columns:
+            H.append(f"Tasa de aprobación: **{100 * df['aprobado'].mean():.1f}%** (umbral ≥ {cfg['umbral_aprob']}).")
+    if {"nota_corte1", "nota_corte2"} <= set(df.columns):
+        d = df["nota_corte2"] - df["nota_corte1"]
+        H.append(f"Entre el corte 1 y el 2 el promedio pasó de {df['nota_corte1'].mean():.2f} a "
+                 f"{df['nota_corte2'].mean():.2f}: {100 * (d > 0).mean():.0f}% mejoró, "
+                 f"{100 * (d < 0).mean():.0f}% empeoró y {100 * (d == 0).mean():.0f}% se mantuvo.")
+    if col_nota in df.columns and df[col_nota].std() > 0:
+        sd, brechas = df[col_nota].std(), []
+        for c in [x for x in cats_eda if x != "estado"]:
+            g = df.groupby(c)[col_nota].agg(["mean", "count"])
+            g = g[g["count"] >= 5]
+            if len(g) >= 2:
+                hi, lo = g["mean"].idxmax(), g["mean"].idxmin()
+                gap = g.at[hi, "mean"] - g.at[lo, "mean"]
+                brechas.append((gap / sd, c, hi, lo, gap, g.at[hi, "mean"], g.at[lo, "mean"]))
+        for _, c, hi, lo, gap, mh, ml in sorted(brechas, reverse=True)[:4]:
+            H.append(f"Por **{c}**, el promedio más alto es **{hi}** ({mh:.2f}) y el más bajo **{lo}** ({ml:.2f}): "
+                     f"brecha de {gap:.2f} puntos ({gap / sd:.1f} desv. est.).")
+        cand = [c for c in nums_eda if c != col_nota and not c.startswith("nota")
+                and c not in ("promedio_cortes", "delta_cortes", "aprobado")]
+        if cand:
+            cors = df[cand + [col_nota]].corr(method="spearman")[col_nota].drop(col_nota).dropna()
+            top = cors.reindex(cors.abs().sort_values(ascending=False).index).head(3)
+            fuertes = [(c, r) for c, r in top.items() if abs(r) >= .15]
+            if fuertes:
+                for c, r in fuertes:
+                    fuerza = "débil" if abs(r) < .3 else "moderada" if abs(r) < .5 else "fuerte"
+                    H.append(f"`{c}` tiene una asociación {fuerza} {'positiva' if r > 0 else 'negativa'} con "
+                             f"{col_nota} (Spearman = {r:.2f}).")
+            else:
+                H.append(f"Ninguna variable numérica muestra asociación relevante con {col_nota} (|Spearman| < 0.15).")
+    H.append("Las asociaciones y brechas son descriptivas: no demuestran causalidad.")
+    return H
+
+
+MAX_CTX = 14000
+
+
+def construir_contexto(df, res, cfg, nums_eda, cats_eda, col_nota, nombre, textos, hallazgos,
+                       incluir_muestra, id_col):
+    base = [c for c in nums_eda if c != "aprobado"]
+    p = [f"## Archivo\nArchivo: {nombre}. Filas finales: {len(df)} (originales: {res['n_inicial']}). "
+         f"Variable de desempeño: {col_nota}. Umbral de aprobación: {cfg['umbral_aprob']}.",
+         "## Preprocesamiento aplicado\n"
+         + (res["log"].to_string(index=False) if not res["log"].empty else "Sin cambios")
+         + f"\nAtípicos: {cfg['metodo_atipicos']} (parámetro {cfg['k_atipicos']}), acción: {cfg['accion_atipicos']}. "
+           f"Imputación numérica: {cfg['metodo_global']}. Categóricas: {cfg['metodo_cat']}.",
+         "## Problemas corregidos\n" + (res["problemas"].to_string(index=False) if not res["problemas"].empty
+                                       else "Ninguno"),
+         "## Estadísticos descriptivos\n" + df[base].describe().T.round(2).to_string()]
+    if not res["resumen_atipicos"].empty:
+        p.append("## Atípicos detectados\n" + res["resumen_atipicos"].to_string(index=False))
+    p.append("## Hallazgos automáticos\n" + "\n".join(f"- {h}" for h in hallazgos))
+    for c in [x for x in cats_eda if x != "estado" and df[x].nunique() <= 12]:
+        g = df.groupby(c)[base].mean().round(2)
+        g.insert(0, "n", df.groupby(c).size())
+        if "aprobado" in df.columns:
+            g["%aprobado"] = (100 * df.groupby(c)["aprobado"].mean()).round(1)
+        p.append(f"## Promedios por {c}\n" + g.to_string())
+    if len(base) >= 2:
+        p.append("## Correlaciones (Spearman)\n" + df[base].corr(method="spearman").round(2).to_string())
+    if "tema_comentario" in df.columns and textos:
+        pal = re.findall(r"[a-záéíóúñü]{4,}", " ".join(df[textos[0]].fillna("")).lower())
+        top = pd.Series([w for w in pal if w not in STOPWORDS]).value_counts().head(15)
+        p.append("## Comentarios de estudiantes\nTemas (n): " + df["tema_comentario"].value_counts().to_dict().__repr__()
+                 + "\nPalabras frecuentes: " + ", ".join(f"{w}({n})" for w, n in top.items()))
+    if incluir_muestra:
+        m = df.drop(columns=[c for c in ([id_col] if id_col else []) + textos if c in df.columns]).head(15)
+        p.append("## Muestra de 15 filas (sin ID ni comentarios)\n" + m.to_string(index=False))
+    return "\n\n".join(p)[:MAX_CTX]
+
+
+# ------------------------------------------------------------------ cliente LLM (Groq u OpenAI)
+BASES = {"Groq": "https://api.groq.com/openai/v1", "OpenAI": None}
+MODELOS_DEFECTO = {"Groq": ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile",
+                            "llama-3.1-8b-instant"],
+                   "OpenAI": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]}
+EXCLUIR_MODELO = ("whisper", "tts", "guard", "orpheus", "playai", "embed", "moderation", "transcribe",
+                  "realtime", "audio", "image", "dall", "davinci", "babbage")
+
+
+def clave_entorno(proveedor: str) -> str:
+    nombre = f"{proveedor.upper()}_API_KEY"
+    try:
+        if nombre in st.secrets:
+            return str(st.secrets[nombre])
+    except Exception:  # noqa: BLE001 - no hay secrets.toml
+        pass
+    return os.environ.get(nombre, "")
+
+
+def crear_cliente(proveedor: str, api_key: str):
+    kw = {"api_key": api_key, "timeout": 90, "max_retries": 1}
+    if BASES[proveedor]:
+        kw["base_url"] = BASES[proveedor]
+    return OpenAI(**kw)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _listar_modelos(proveedor: str, api_key: str):
+    ids = sorted(m.id for m in crear_cliente(proveedor, api_key).models.list().data)
+    ids = [i for i in ids if not any(x in i.lower() for x in EXCLUIR_MODELO)]
+    if proveedor == "OpenAI":
+        ids = [i for i in ids if i.startswith(("gpt-", "o1", "o3", "o4", "chatgpt"))]
+    return ids
+
+
+def listar_modelos(proveedor: str, api_key: str):
+    try:
+        return _listar_modelos(proveedor, api_key)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def flujo_llm(cliente, modelo, mensajes, temperatura, max_tokens=4096):
+    kw = {"model": modelo, "messages": mensajes, "stream": True, "max_completion_tokens": max_tokens}
+    if not modelo.startswith(("o1", "o3", "o4", "gpt-5")):
+        kw["temperature"] = temperatura
+    for ch in cliente.chat.completions.create(**kw):
+        if ch.choices and ch.choices[0].delta and ch.choices[0].delta.content:
+            yield ch.choices[0].delta.content
+
+
+def mensaje_error(e: Exception) -> str:
+    n = type(e).__name__
+    if n == "AuthenticationError":
+        return "API key inválida o sin permisos. Revisa que la hayas copiado completa."
+    if n == "RateLimitError":
+        return "Se alcanzó el límite de uso del modelo. Espera un momento o elige otro modelo."
+    if n in ("NotFoundError", "BadRequestError"):
+        return f"El modelo o la solicitud no fue aceptada: {str(e)[:250]}"
+    if n in ("APIConnectionError", "APITimeoutError"):
+        return "No hubo conexión con el proveedor. Intenta de nuevo."
+    return f"Error del proveedor ({n}): {str(e)[:250]}"
+
+
+def prompt_sistema(contexto: str) -> str:
+    return ("Eres un analista de datos educativos que acompaña a docentes y directivos. Responde SIEMPRE en "
+            "español, con claridad y concisión. Usa ÚNICAMENTE la información del CONTEXTO; si algo no está, "
+            "dilo y sugiere qué opción de la app permitiría verlo. No inventes cifras. Distingue asociación de "
+            "causalidad y menciona las limitaciones (muestra pequeña, valores imputados). Los estudiantes son "
+            "anónimos: no intentes identificarlos. Usa Markdown (listas y negritas).\n\n=== CONTEXTO ===\n"
+            + contexto)
+
+
+def prompt_informe(audiencia: str, longitud: str) -> str:
+    return (f"Redacta un informe de hallazgos del análisis exploratorio dirigido a: {audiencia}. "
+            f"Extensión: {longitud}. Usa exactamente estas secciones en Markdown: ## Resumen ejecutivo, "
+            "## Calidad de los datos y decisiones de preproceso, ## Hallazgos principales (con cifras), "
+            "## Factores asociados al desempeño, ## Voz de los estudiantes, ## Recomendaciones accionables, "
+            "## Limitaciones. Cita cifras del contexto y no inventes ninguna.")
+
+
+# ------------------------------------------------------------------ exportación de hallazgos
+def df_a_md(d: pd.DataFrame, max_filas: int = 40) -> str:
+    d = d.head(max_filas)
+    cab = "| " + " | ".join(map(str, d.columns)) + " |"
+    sep = "| " + " | ".join("---" for _ in d.columns) + " |"
+    filas = ["| " + " | ".join(str(v).replace("|", "/").replace("\n", " ") for v in r) + " |"
+             for r in d.itertuples(index=False)]
+    return "\n".join([cab, sep] + filas)
+
+
+def bajar_titulos(texto: str, n: int) -> str:
+    return re.sub(r"(?m)^(#{1,6})(\s)", lambda m: "#" * min(len(m.group(1)) + n, 6) + m.group(2), texto)
+
+
+def md_a_html(md: str, titulo: str) -> bytes:
+    cuerpo = md_lib.markdown(md, extensions=["tables", "fenced_code"])
+    css = ("body{font-family:Segoe UI,Arial,sans-serif;max-width:920px;margin:2rem auto;padding:0 1rem;"
+           "line-height:1.55;color:#222}table{border-collapse:collapse;margin:1rem 0;font-size:.9rem}"
+           "th,td{border:1px solid #ccc;padding:4px 8px}th{background:#f0f3f7}code,pre{background:#f6f8fa;"
+           "padding:2px 4px;border-radius:4px}pre{padding:10px;overflow:auto}h1,h2{border-bottom:1px solid #ddd;"
+           "padding-bottom:.2rem}")
+    return f"<!doctype html><html lang='es'><head><meta charset='utf-8'><title>{titulo}</title>" \
+           f"<style>{css}</style></head><body>{cuerpo}</body></html>".encode("utf-8")
+
+
+def _runs(parrafo, texto):
+    for i, parte in enumerate(re.split(r"\*\*(.+?)\*\*", texto.replace("`", ""))):
+        if parte:
+            parrafo.add_run(parte).bold = bool(i % 2)
+
+
+def md_a_docx(md: str) -> bytes:
+    doc = Document()
+    lineas, i = md.splitlines(), 0
+    while i < len(lineas):
+        l = lineas[i].rstrip()
+        if l.startswith("```"):
+            i += 1
+            bloque = []
+            while i < len(lineas) and not lineas[i].startswith("```"):
+                bloque.append(lineas[i])
+                i += 1
+            run = doc.add_paragraph().add_run("\n".join(bloque))
+            run.font.name, run.font.size = "Courier New", Pt(8)
+        elif l.startswith("|"):
+            filas = []
+            while i < len(lineas) and lineas[i].strip().startswith("|"):
+                celdas = [c.strip() for c in lineas[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r":?-{2,}:?", c) for c in celdas if c):
+                    filas.append(celdas)
+                i += 1
+            if filas:
+                ncol = max(len(f) for f in filas)
+                t = doc.add_table(rows=len(filas), cols=ncol, style="Table Grid")
+                for r, fila in enumerate(filas):
+                    for c in range(ncol):
+                        celda = t.cell(r, c)
+                        celda.text = ""
+                        _runs(celda.paragraphs[0], fila[c] if c < len(fila) else "")
+                        for run in celda.paragraphs[0].runs:
+                            run.font.size = Pt(8)
+                            run.bold = run.bold or r == 0
+            continue
+        elif l.startswith("#"):
+            nivel = len(l) - len(l.lstrip("#"))
+            doc.add_heading(l.lstrip("#").strip().replace("**", ""), min(nivel, 4))
+        elif re.match(r"^\s*[-*] ", l):
+            _runs(doc.add_paragraph(style="List Bullet"), re.sub(r"^\s*[-*] ", "", l))
+        elif re.match(r"^\s*\d+[.)] ", l):
+            _runs(doc.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)] ", "", l))
+        elif l.strip():
+            _runs(doc.add_paragraph(), l)
+        i += 1
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 # ================================================================== INTERFAZ
 st.title("🎓 Preproceso y EDA · Desempeño estudiantil")
 st.caption("Carga tu archivo, ajusta la limpieza, la imputación y los atípicos en la barra lateral, "
@@ -490,6 +749,8 @@ if raw.empty:
     st.stop()
 
 sig = f"{nombre}-{len(contenido)}"
+if st.session_state.get("_sig") != sig:  # archivo nuevo: reiniciar chat e informe
+    st.session_state.update(_sig=sig, chat=[], informe=None)
 cols = [str(c).strip() for c in raw.columns]
 raw.columns = cols
 
@@ -607,6 +868,32 @@ with st.sidebar:
         esc_cols = st.multiselect("Columnas a escalar", nums, default=nums, key=f"esc_{sig}")
         quitar_id = st.toggle("Quitar identificador", value=True, key="qid")
 
+    # ---------------------------------------------------------- asistente IA
+    with st.expander("🤖 8 · Asistente IA (Groq / OpenAI)", expanded=False):
+        proveedor = st.selectbox("Proveedor", ["Groq", "OpenAI"], key="prov")
+        api_key = st.text_input(f"API key de {proveedor}", type="password", key=f"apikey_{proveedor}",
+                                placeholder="gsk_..." if proveedor == "Groq" else "sk-...",
+                                help="Se usa solo en esta sesión; no se guarda ni se exporta.")
+        if not api_key:
+            api_key = clave_entorno(proveedor)
+            if api_key:
+                st.caption("🔑 Usando la clave configurada en el entorno / secrets.")
+        modelos = (listar_modelos(proveedor, api_key) if api_key else []) or MODELOS_DEFECTO[proveedor]
+        pref = MODELOS_DEFECTO[proveedor][0]
+        modelo_sel = st.selectbox("Modelo", modelos, index=modelos.index(pref) if pref in modelos else 0,
+                                  key=f"model_{proveedor}")
+        modelo_otro = st.text_input("…o escribe otro ID de modelo (opcional)", key=f"model_otro_{proveedor}")
+        modelo_llm = modelo_otro.strip() or modelo_sel
+        temperatura = st.slider("Temperatura", 0.0, 1.0, 0.3, 0.1, key="temp")
+        audiencia = st.selectbox("Audiencia del informe", ["Docentes", "Directivos académicos",
+                                                           "Equipo técnico / analistas"], key="aud")
+        longitud = st.selectbox("Extensión", ["Breve (≈250 palabras)", "Estándar (≈500 palabras)",
+                                              "Detallada (≈900 palabras)"], index=1, key="lon")
+        incluir_muestra = st.toggle("Enviar también 15 filas de muestra (sin ID ni comentarios)", value=False,
+                                    key="muestra")
+        st.caption("🔒 Al usar la IA se envía al proveedor un **resumen agregado** del EDA (estadísticos, "
+                   "tablas por grupo, temas), no el archivo completo.")
+
 # ------------------------------------------------------------------ configuración consolidada
 rangos_ok = rangos.copy()
 cfg = {
@@ -639,7 +926,7 @@ m[4].metric("Atípicos detectados", n_atip)
 m[5].metric("Nulos finales", nulos_fin)
 
 tabs = st.tabs(["🔎 Calidad", "📊 EDA", "🚨 Atípicos", "🔗 Correlaciones", "📈 Tendencias",
-                "💬 Comentarios", "⬇️ Exportar"])
+                "💬 Comentarios", "⬇️ Exportar", "🤖 Asistente IA", "📝 Hallazgos"])
 
 # ------------------------------------------------------------------ Calidad
 with tabs[0]:
@@ -900,3 +1187,130 @@ with tabs[6]:
     st.dataframe(listo, width="stretch", height=300)
     st.caption(f"{listo.shape[0]} filas × {listo.shape[1]} columnas · nulos: {int(listo.isna().sum().sum())}")
     st.download_button("⬇️ CSV para modelado", a_csv(listo), "datos_modelado.csv", "text/csv")
+
+# ------------------------------------------------------------------ hallazgos y contexto (compartidos)
+hallazgos = hallazgos_automaticos(df, res, cfg, nums_eda, cats_eda, col_nota, n_atip)
+contexto = construir_contexto(df, res, cfg, nums_eda, cats_eda, col_nota, nombre, textos, hallazgos,
+                              incluir_muestra, id_col)
+
+# ------------------------------------------------------------------ Asistente IA
+with tabs[7]:
+    st.subheader("🤖 Asistente IA")
+    if not api_key:
+        st.info("Ingresa tu API key en la barra lateral (sección **8 · Asistente IA**). "
+                "Con Groq puedes crear una en console.groq.com → API Keys. "
+                "Mientras tanto, la pestaña **📝 Hallazgos** ya muestra un resumen automático sin IA.")
+    else:
+        st.caption(f"Proveedor: **{proveedor}** · Modelo: **{modelo_llm}** · "
+                   f"Contexto enviado: ~{len(contexto):,} caracteres (se actualiza con tu configuración).")
+        with st.expander("Ver el contexto que recibe el modelo"):
+            st.code(contexto, language="text")
+
+    st.markdown("#### 📝 Informe de hallazgos")
+    if st.button("Generar informe con IA", type="primary", disabled=not api_key, key="btn_informe"):
+        try:
+            mensajes = [{"role": "system", "content": prompt_sistema(contexto)},
+                        {"role": "user", "content": prompt_informe(audiencia, longitud)}]
+            texto = st.write_stream(flujo_llm(crear_cliente(proveedor, api_key), modelo_llm, mensajes, temperatura))
+            st.session_state["informe"] = {"texto": texto, "modelo": f"{proveedor} · {modelo_llm}",
+                                           "fecha": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        except Exception as e:  # noqa: BLE001
+            st.error(mensaje_error(e))
+    elif st.session_state.get("informe"):
+        inf = st.session_state["informe"]
+        st.markdown(inf["texto"])
+        st.caption(f"Generado con {inf['modelo']} el {inf['fecha']}. Revisa las cifras antes de compartirlo.")
+    else:
+        st.caption("Aún no se ha generado un informe.")
+
+    st.markdown("#### 💬 Chat sobre el EDA")
+    sugeridas = ["¿Cuáles son los 3 hallazgos más importantes?",
+                 "¿Qué grupos tienen peor desempeño y por qué podría ser?",
+                 "¿Qué tan confiables son los datos tras el preproceso?",
+                 "¿Qué recomendaciones darías a los docentes?"]
+    cols_s = st.columns(len(sugeridas))
+    for i, q in enumerate(sugeridas):
+        if cols_s[i].button(q, key=f"sug_{i}", disabled=not api_key):
+            st.session_state["pend"] = q
+    if st.button("🗑️ Limpiar chat", key="btn_limpiar"):
+        st.session_state["chat"] = []
+
+    for msg in st.session_state["chat"]:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+    pregunta = st.chat_input("Pregunta algo sobre los datos o el EDA…", disabled=not api_key, key="chat_in") \
+        or st.session_state.pop("pend", None)
+    if pregunta and api_key:
+        with st.chat_message("user"):
+            st.markdown(pregunta)
+        mensajes = ([{"role": "system", "content": prompt_sistema(contexto)}]
+                    + st.session_state["chat"][-12:] + [{"role": "user", "content": pregunta}])
+        with st.chat_message("assistant"):
+            try:
+                resp = st.write_stream(flujo_llm(crear_cliente(proveedor, api_key), modelo_llm, mensajes,
+                                                 temperatura))
+            except Exception as e:  # noqa: BLE001
+                resp = None
+                st.error(mensaje_error(e))
+        if resp:
+            st.session_state["chat"] += [{"role": "user", "content": pregunta},
+                                         {"role": "assistant", "content": resp}]
+
+# ------------------------------------------------------------------ Hallazgos y exportación
+with tabs[8]:
+    st.subheader("Hallazgos automáticos (sin IA)")
+    st.markdown("\n".join(f"- {h}" for h in hallazgos))
+
+    st.subheader("Exportar hallazgos")
+    titulo = st.text_input("Título del informe", f"Hallazgos del EDA · {nombre}", key="h_titulo")
+    opciones = ["Resumen de datos y preproceso", "Hallazgos automáticos", "Análisis generado por IA",
+                "Conversación con el asistente", "Configuración utilizada"]
+    incluir = st.multiselect("Secciones a incluir", opciones,
+                             default=[o for o in opciones if o != "Configuración utilizada"], key="h_secc")
+    informe_ia = st.session_state.get("informe")
+    chat = st.session_state.get("chat", [])
+
+    partes = [f"# {titulo}", f"_Generado el {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
+                             f"Archivo: {nombre} · {len(df)} registros_"]
+    if "Resumen de datos y preproceso" in incluir:
+        partes.append("## Datos y preprocesamiento")
+        partes.append(f"- Filas originales: {res['n_inicial']} · filas finales: {len(df)}\n"
+                      f"- Nulos tras limpieza: {nulos_ini} · nulos finales: {nulos_fin}\n"
+                      f"- Atípicos detectados: {n_atip} ({cfg['metodo_atipicos']}, parámetro {cfg['k_atipicos']}, "
+                      f"acción: {cfg['accion_atipicos']})\n- Imputación numérica: {cfg['metodo_global']}")
+        if not log.empty:
+            partes += ["### Registro de transformaciones", df_a_md(log)]
+        if not problemas.empty:
+            partes += ["### Problemas corregidos", df_a_md(problemas)]
+        if nums_eda:
+            partes += ["### Estadísticos descriptivos", df_a_md(df[nums_eda].describe().T.round(2).reset_index()
+                                                                .rename(columns={"index": "variable"}))]
+    if "Hallazgos automáticos" in incluir:
+        partes += ["## Hallazgos automáticos", "\n".join(f"- {h}" for h in hallazgos)]
+    if "Análisis generado por IA" in incluir:
+        if informe_ia:
+            partes += ["## Análisis generado por IA",
+                       f"_Modelo: {informe_ia['modelo']} · {informe_ia['fecha']} · revisar cifras antes de difundir_",
+                       bajar_titulos(informe_ia["texto"], 1)]
+        else:
+            st.caption("ℹ️ Aún no hay informe de IA; genera uno en la pestaña 🤖 para incluirlo.")
+    if "Conversación con el asistente" in incluir and chat:
+        partes.append("## Conversación con el asistente")
+        for m in chat:
+            if m["role"] == "user":
+                partes.append(f"**Pregunta:** {m['content']}")
+            else:
+                partes.append(bajar_titulos(m["content"], 3))
+    if "Configuración utilizada" in incluir:
+        partes += ["## Configuración utilizada", "```json", json.dumps(cfg_json, ensure_ascii=False, indent=2,
+                                                                       default=str), "```"]
+    informe_md = "\n\n".join(partes)
+
+    c1, c2, c3 = st.columns(3)
+    c1.download_button("⬇️ Markdown (.md)", informe_md.encode("utf-8"), "hallazgos_eda.md", "text/markdown")
+    c2.download_button("⬇️ HTML (imprimible a PDF)", md_a_html(informe_md, titulo), "hallazgos_eda.html",
+                       "text/html")
+    c3.download_button("⬇️ Word (.docx)", md_a_docx(informe_md), "hallazgos_eda.docx",
+                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    with st.expander("Vista previa del informe"):
+        st.markdown(informe_md)
