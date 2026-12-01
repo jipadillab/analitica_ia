@@ -89,7 +89,7 @@ def _palabras_a_numero(tokens):
 
 def a_numero(x):
     """Convierte un valor a número. Devuelve (valor, tipo): num | texto | invalido | nulo."""
-    if x is None or (isinstance(x, float) and np.isnan(x)):
+    if x is None or x is pd.NA or (isinstance(x, float) and np.isnan(x)):
         return np.nan, "nulo"
     if isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, bool):
         return float(x), "num"
@@ -869,15 +869,21 @@ with st.sidebar:
         quitar_id = st.toggle("Quitar identificador", value=True, key="qid")
 
     # ---------------------------------------------------------- asistente IA
-    with st.expander("🤖 8 · Asistente IA (Groq / OpenAI)", expanded=False):
-        proveedor = st.selectbox("Proveedor", ["Groq", "OpenAI"], key="prov")
-        api_key = st.text_input(f"API key de {proveedor}", type="password", key=f"apikey_{proveedor}",
-                                placeholder="gsk_..." if proveedor == "Groq" else "sk-...",
-                                help="Se usa solo en esta sesión; no se guarda ni se exporta.")
-        if not api_key:
-            api_key = clave_entorno(proveedor)
-            if api_key:
-                st.caption("🔑 Usando la clave configurada en el entorno / secrets.")
+    st.divider()
+    st.subheader("🔑 8 · Asistente IA")
+    proveedor = st.selectbox("Proveedor", ["Groq", "OpenAI"], key="prov")
+    api_key = st.text_input(f"API key de {proveedor}", type="password", key=f"apikey_{proveedor}",
+                            placeholder="gsk_..." if proveedor == "Groq" else "sk-...",
+                            help="Se usa solo en esta sesión; no se guarda ni se exporta.")
+    if not api_key:
+        api_key = clave_entorno(proveedor)
+        if api_key:
+            st.caption("🔑 Usando la clave configurada en el entorno / secrets.")
+    elif listar_modelos(proveedor, api_key):
+        st.caption("✅ Clave válida")
+    else:
+        st.caption("⚠️ No se pudo verificar la clave; se usará la lista de modelos por defecto.")
+    with st.expander("Modelo y opciones de IA", expanded=False):
         modelos = (listar_modelos(proveedor, api_key) if api_key else []) or MODELOS_DEFECTO[proveedor]
         pref = MODELOS_DEFECTO[proveedor][0]
         modelo_sel = st.selectbox("Modelo", modelos, index=modelos.index(pref) if pref in modelos else 0,
@@ -1168,9 +1174,9 @@ with tabs[6]:
     c1.download_button("⬇️ CSV limpio", a_csv(df), "datos_limpios.csv", "text/csv")
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        df.to_excel(xw, "datos_limpios", index=False)
-        log.to_excel(xw, "registro", index=False)
-        problemas.to_excel(xw, "problemas", index=False)
+        df.to_excel(xw, sheet_name="datos_limpios", index=False)
+        log.to_excel(xw, sheet_name="registro", index=False)
+        problemas.to_excel(xw, sheet_name="problemas", index=False)
     c2.download_button("⬇️ Excel (datos + registro)", buf.getvalue(), "datos_limpios.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     cfg_json = {k: v for k, v in cfg.items() if k not in ("rangos", "reglas_tema")}
